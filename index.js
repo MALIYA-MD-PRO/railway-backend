@@ -5,6 +5,7 @@ import { getUnbanCode, redactSensitive, getSessionSecret, getFrontendUrl } from 
 import express    from "express";
 import helmet     from "helmet";
 import cors       from "cors";
+import crypto     from "crypto";
 import jwt        from "jsonwebtoken";
 import { fileURLToPath } from "url";
 import path       from "path";
@@ -51,6 +52,17 @@ import("events").then((m) => { m.EventEmitter.defaultMaxListeners = 500; });
 app.set("trust proxy", 1);
 app.disable("x-powered-by");
 
+// Timing-safe secret comparison helper
+function safeSecretMatch(a, b) {
+  const bufA = Buffer.from(String(a || ""), "utf8");
+  const bufB = Buffer.from(String(b || ""), "utf8");
+  if (bufA.length !== bufB.length) {
+    crypto.timingSafeEqual(bufA, bufA);
+    return false;
+  }
+  return crypto.timingSafeEqual(bufA, bufB);
+}
+
 // ─────────────────────────────────────────────────────────────────
 //  LAYER 01 — HELMET: HTTP security headers
 // ─────────────────────────────────────────────────────────────────
@@ -58,6 +70,7 @@ app.use(helmet({
   contentSecurityPolicy:     false,
   crossOriginEmbedderPolicy: false,
   referrerPolicy:            { policy: "strict-origin-when-cross-origin" },
+  hsts:                      { maxAge: 31536000, includeSubDomains: true },
 }));
 
 // ─────────────────────────────────────────────────────────────────
@@ -86,18 +99,18 @@ app.use(cors({
     }
   },
   methods:        ["GET", "POST", "DELETE", "OPTIONS"],
-  allowedHeaders: ["Content-Type", "Authorization", "x-api-key", "x-settings-token", "x-admin-pin"],
+  allowedHeaders: ["Content-Type", "Authorization", "x-api-key", "x-settings-token", "x-admin-pin", "x-pin-only"],
   credentials:    true,
 }));
 
 // ─────────────────────────────────────────────────────────────────
-//  LAYER 03 — PAYLOAD SIZE LIMIT
+//  LAYER 03 — PAYLOAD SIZE LIMIT & MALFORMED JSON SHIELD
 // ─────────────────────────────────────────────────────────────────
 app.use(express.json({ limit: "10kb" }));
 app.use(express.urlencoded({ extended: true, limit: "10kb" }));
 
 // ─────────────────────────────────────────────────────────────────
-//  LAYER 04 — HPP
+//  LAYER 04 — HPP (HTTP Parameter Pollution Protection)
 // ─────────────────────────────────────────────────────────────────
 app.use(hpp());
 
@@ -120,7 +133,7 @@ app.use(passport.initialize());
 app.use(passport.session());
 
 // ─────────────────────────────────────────────────────────────────
-//  Unban list & Rate Limiter
+//  Unban list & Multi-Layer DDoS / Brute-Force Rate Limiters
 // ─────────────────────────────────────────────────────────────────
 const unbanList = new Map();
 
@@ -128,6 +141,46 @@ function getClientIP(req) {
   const forwarded = req.headers["x-forwarded-for"];
   return forwarded ? forwarded.split(",")[0].trim() : req.socket.remoteAddress;
 }
+
+// Global burst flood limiter (blocks DDoS / automated scraping floods)
+const globalBurstLimiter = rateLimit({
+  windowMs: 60 * 1000, // 1 minute
+  max: 120,            // max 120 requests per minute per IP
+  standardHeaders: true,
+  legacyHeaders: false,
+  keyGenerator: (req) => getClientIP(req),
+  skip: (req) => req.path === "/health" || req.path === "/_health" || req.path === "/ping",
+  handler: (req, res) => {
+    securityLogger.warn(`GLOBAL_FLOOD_BLOCKED ip=${getClientIP(req)} path=${req.path}`);
+    res.status(429).json({ ok: false, error: "Too many requests. Slow down and try again shortly." });
+  },
+});
+
+// Strict Auth / Unban brute-force limiter
+const authBruteLimiter = rateLimit({
+  windowMs: 15 * 60 * 1000, // 15 minutes
+  max: 20,                  // max 20 attempts per 15 mins
+  standardHeaders: true,
+  legacyHeaders: false,
+  keyGenerator: (req) => getClientIP(req),
+  handler: (req, res) => {
+    securityLogger.warn(`AUTH_BRUTE_BLOCKED ip=${getClientIP(req)} path=${req.path}`);
+    res.status(429).json({ ok: false, error: "Too many authentication attempts. Try again in 15 minutes." });
+  },
+});
+
+// API abuse limiter for react, poll, chat, yt
+const apiAbuseLimiter = rateLimit({
+  windowMs: 60 * 1000, // 1 minute
+  max: 35,             // max 35 API calls per minute per IP
+  standardHeaders: true,
+  legacyHeaders: false,
+  keyGenerator: (req) => getClientIP(req),
+  handler: (req, res) => {
+    securityLogger.warn(`API_RATE_LIMIT ip=${getClientIP(req)} path=${req.path}`);
+    res.status(429).json({ ok: false, error: "Rate limit exceeded. Please wait a minute before trying again." });
+  },
+});
 
 const generateLimiter = rateLimit({
   windowMs: 24 * 60 * 60 * 1000,
@@ -157,6 +210,8 @@ const generateLimiter = rateLimit({
     req.path === "/health" || req.path === "/_health" || req.path === "/ping",
 });
 
+app.use(globalBurstLimiter);
+
 // ─────────────────────────────────────────────────────────────────
 //  Health / ping
 // ─────────────────────────────────────────────────────────────────
@@ -165,9 +220,19 @@ app.get(["/health", "/_health", "/ping"], (_req, res) => {
 });
 
 // ─────────────────────────────────────────────────────────────────
-//  SSE log stream
+//  SSE log stream (with per-IP connection cap against socket exhaustion)
 // ─────────────────────────────────────────────────────────────────
+const sseClientsPerIp = new Map();
+const MAX_SSE_PER_IP = 4;
+
 app.get("/events", (req, res) => {
+  const ip = getClientIP(req);
+  const current = sseClientsPerIp.get(ip) || 0;
+  if (current >= MAX_SSE_PER_IP) {
+    return res.status(429).json({ ok: false, error: "Too many active console streams from this IP." });
+  }
+  sseClientsPerIp.set(ip, current + 1);
+
   res.set({
     "Content-Type":      "text/event-stream",
     "Cache-Control":     "no-cache",
@@ -177,22 +242,33 @@ app.get("/events", (req, res) => {
   res.flushHeaders();
   const remove = addLogClient(res);
   const hb     = setInterval(() => { try { res.write(": ping\n\n"); } catch (_) {} }, 25000);
-  req.on("close", () => { clearInterval(hb); remove(); });
+  req.on("close", () => {
+    clearInterval(hb);
+    remove();
+    const left = (sseClientsPerIp.get(ip) || 1) - 1;
+    if (left <= 0) sseClientsPerIp.delete(ip);
+    else sseClientsPerIp.set(ip, left);
+  });
 });
 
 // ─────────────────────────────────────────────────────────────────
-//  LAYER 07 — NoSQL INJECTION PROTECTION
+//  LAYER 07 — Deep NoSQL & Prototype Pollution Protection
 // ─────────────────────────────────────────────────────────────────
-function sanitizeMongo(obj, ip = "") {
-  if (!obj || typeof obj !== "object") return;
+function sanitizeMongo(obj, ip = "", depth = 0) {
+  if (!obj || typeof obj !== "object" || depth > 8) return;
   for (const key of Object.keys(obj)) {
+    if (key === "__proto__" || key === "constructor" || key === "prototype") {
+      delete obj[key];
+      securityLogger.warn(`PROTO_POLLUTION_BLOCKED ip=${ip} key="${key}"`);
+      continue;
+    }
     if (key.startsWith("$") || key.includes(".")) {
       const safeKey = key.replace(/\$/g, "_").replace(/\./g, "_");
       obj[safeKey]  = obj[key];
       delete obj[key];
       securityLogger.warn(`NOSQL_INJECTION_BLOCKED ip=${ip} key="${key}"`);
     } else if (typeof obj[key] === "object" && obj[key] !== null) {
-      sanitizeMongo(obj[key], ip);
+      sanitizeMongo(obj[key], ip, depth + 1);
     }
   }
 }
@@ -200,6 +276,7 @@ function sanitizeMongo(obj, ip = "") {
 app.use((req, _res, next) => {
   const ip = getClientIP(req);
   sanitizeMongo(req.body,   ip);
+  sanitizeMongo(req.query,  ip);
   sanitizeMongo(req.params, ip);
   next();
 });
@@ -233,9 +310,9 @@ app.get(["/profile", "/profile.html"], (_req, res) => sendHtmlPage(res, "profile
 app.get(["/admin-poll", "/admin-poll.html"], (_req, res) => sendHtmlPage(res, "admin-poll.html"));
 
 // ─────────────────────────────────────────────────────────────────
-//  Unban verification endpoint
+//  Unban verification endpoint (Brute-force & timing-attack hardened)
 // ─────────────────────────────────────────────────────────────────
-app.post("/unban-verify", (req, res) => {
+app.post("/unban-verify", authBruteLimiter, (req, res) => {
   const { code }    = req.body || {};
   const correctCode = getUnbanCode();
   const ip          = getClientIP(req);
@@ -243,7 +320,7 @@ app.post("/unban-verify", (req, res) => {
   if (!correctCode) {
     return res.status(503).json({ ok: false, error: "Unban service not configured." });
   }
-  if (!code || String(code).trim() !== String(correctCode).trim()) {
+  if (!code || !safeSecretMatch(String(code).trim(), String(correctCode).trim())) {
     securityLogger.warn(`UNBAN_WRONG_CODE ip=${ip}`);
     return res.status(403).json({ ok: false, error: "Invalid code. Try again." });
   }
@@ -281,14 +358,14 @@ function requireJWT(req, res, next) {
   }
 }
 
-app.post("/admin/token", (req, res) => {
+app.post("/admin/token", authBruteLimiter, (req, res) => {
   const secret = getUnbanCode();
   if (!secret) return res.status(503).json({ ok: false, error: "Auth not configured." });
 
   const { code } = req.body || {};
   const ip       = getClientIP(req);
 
-  if (!code || String(code).trim() !== String(secret).trim()) {
+  if (!code || !safeSecretMatch(String(code).trim(), String(secret).trim())) {
     securityLogger.warn(`ADMIN_TOKEN_WRONG_CODE ip=${ip}`);
     return res.status(403).json({ ok: false, error: "Invalid code." });
   }
@@ -310,7 +387,7 @@ app.post("/admin/logout", (_req, res) => {
   res.json({ ok: true });
 });
 
-app.get("/session-id", (_req, res) => res.json({ sessionId: getSessionId() }));
+app.get("/session-id", requireJWT, (_req, res) => res.json({ sessionId: getSessionId() }));
 
 app.post("/session-id/clear", requireJWT, (_req, res) => {
   setSessionId("");
@@ -320,15 +397,15 @@ app.post("/session-id/clear", requireJWT, (_req, res) => {
 // ─────────────────────────────────────────────────────────────────
 //  API Routes
 // ─────────────────────────────────────────────────────────────────
-app.use("/auth",      authRouter);
-app.use("/api-keys",  apiKeysRouter);
-app.use("/api/react", reactRouter);
-app.use("/api/poll",  pollRouter);
-app.use("/pair",      generateLimiter, pairRouter);
-app.use("/qr",        generateLimiter, qrRouter);
-app.use("/api/chat",  chatRouter);
-app.use("/yt",        ytRouter);
-app.use("/x-admin",   adminPanelRouter);
+app.use("/auth",      authBruteLimiter, authRouter);
+app.use("/api-keys",  apiAbuseLimiter,  apiKeysRouter);
+app.use("/api/react", apiAbuseLimiter,  reactRouter);
+app.use("/api/poll",  apiAbuseLimiter,  pollRouter);
+app.use("/pair",      generateLimiter,  pairRouter);
+app.use("/qr",        generateLimiter,  qrRouter);
+app.use("/api/chat",  apiAbuseLimiter,  chatRouter);
+app.use("/yt",        apiAbuseLimiter,  ytRouter);
+app.use("/x-admin",   authBruteLimiter, adminPanelRouter);
 
 // ─────────────────────────────────────────────────────────────────
 //  SECURE GLOBAL ERROR HANDLER
@@ -342,7 +419,7 @@ app.use((err, req, res, _next) => {
   res.status(status).json({ error: safeMsg });
 });
 
-app.listen(PORT, "0.0.0.0", () => {
+const server = app.listen(PORT, "0.0.0.0", () => {
   console.log(`✅ Server running on port ${PORT}`);
   warmupDb().then(() => {
     setInterval(keepAlivePing, 30 * 1000);
@@ -352,3 +429,8 @@ app.listen(PORT, "0.0.0.0", () => {
     http.get(`http://localhost:${PORT}/health`, (r) => r.resume()).on("error", () => {});
   }, 4 * 60 * 1000);
 });
+
+// Slowloris & HTTP socket timeout hardening
+server.headersTimeout   = 20 * 1000;
+server.requestTimeout   = 60 * 1000;
+server.keepAliveTimeout = 15 * 1000;
