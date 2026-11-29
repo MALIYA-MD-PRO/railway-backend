@@ -50,6 +50,56 @@ function getClientIP(req) {
   return req.socket?.remoteAddress || "unknown";
 }
 
+// Timing-safe string comparison to prevent timing side-channel attacks
+function safeCompare(a, b) {
+  const strA = String(a || "");
+  const strB = String(b || "");
+  const bufA = Buffer.from(strA, "utf8");
+  const bufB = Buffer.from(strB, "utf8");
+  if (bufA.length !== bufB.length) {
+    crypto.timingSafeEqual(bufA, bufA);
+    return false;
+  }
+  return crypto.timingSafeEqual(bufA, bufB);
+}
+
+// Anti-Brute-Force tracker for Admin PIN attempts (locks IP for 30m after 5 failed tries)
+const adminPinAttempts = new Map();
+const MAX_ADMIN_PIN_FAILS = 5;
+const ADMIN_LOCKOUT_MS = 30 * 60 * 1000;
+
+function checkAdminBruteForce(ip) {
+  const rec = adminPinAttempts.get(ip);
+  if (!rec) return { locked: false };
+  if (rec.lockedUntil && rec.lockedUntil > Date.now()) {
+    return { locked: true, retryAfterSec: Math.ceil((rec.lockedUntil - Date.now()) / 1000) };
+  }
+  if (rec.lockedUntil && rec.lockedUntil <= Date.now()) {
+    adminPinAttempts.delete(ip);
+  }
+  return { locked: false };
+}
+
+function recordAdminPinFail(ip) {
+  const now = Date.now();
+  const rec = adminPinAttempts.get(ip) || { count: 0, lockedUntil: 0 };
+  rec.count += 1;
+  if (rec.count >= MAX_ADMIN_PIN_FAILS) {
+    rec.lockedUntil = now + ADMIN_LOCKOUT_MS;
+  }
+  adminPinAttempts.set(ip, rec);
+  // Cleanup stale entries
+  if (adminPinAttempts.size > 1000) {
+    for (const [k, v] of adminPinAttempts.entries()) {
+      if (v.lockedUntil && v.lockedUntil < now) adminPinAttempts.delete(k);
+    }
+  }
+}
+
+function clearAdminPinFail(ip) {
+  adminPinAttempts.delete(ip);
+}
+
 function signPayload(bodyObj) {
   const ts = Date.now();
   const sig = crypto
@@ -249,17 +299,34 @@ async function requireGoogleUser(req, res, next) {
   }
 }
 
+// PIN-Only Admin Middleware (Authenticates directly via UNBAN_CODE with brute-force protection)
 function requirePollAdmin(req, res, next) {
-  if (!req.isPollAdmin) {
-    return res.status(403).json({
+  const ip = getClientIP(req);
+  const bfCheck = checkAdminBruteForce(ip);
+  if (bfCheck.locked) {
+    return res.status(429).json({
       ok: false,
-      error: "Forbidden: Not an authorized admin account.",
+      error: `Too many invalid PIN attempts. Try again in ${Math.ceil(bfCheck.retryAfterSec / 60)} minutes.`,
     });
   }
 
   const secretPin = getUnbanCode();
-  const providedPin = String(req.headers["x-admin-pin"] || "").trim();
-  if (secretPin && providedPin !== String(secretPin).trim()) {
+  if (!secretPin) {
+    return res.status(503).json({
+      ok: false,
+      error: "Admin PIN (UNBAN_CODE) is not configured on server.",
+    });
+  }
+
+  const providedPin = String(
+    req.headers["x-admin-pin"] ||
+    req.body?.pin ||
+    req.query?.pin ||
+    ""
+  ).trim();
+
+  if (!providedPin || !safeCompare(providedPin, String(secretPin).trim())) {
+    recordAdminPinFail(ip);
     return res.status(403).json({
       ok: false,
       needPin: true,
@@ -267,6 +334,8 @@ function requirePollAdmin(req, res, next) {
     });
   }
 
+  clearAdminPinFail(ip);
+  req.isPollAdmin = true;
   return next();
 }
 
@@ -458,9 +527,9 @@ router.get("/status/:jobId", requireGoogleUser, async (req, res) => {
 });
 
 // ---------------------------------------------------------------------------
-// Secret Admin API Routes
+// Secret Admin API Routes (PIN-Only Access via UNBAN_CODE)
 // ---------------------------------------------------------------------------
-router.get("/admin/overview", requireGoogleUser, requirePollAdmin, async (_req, res) => {
+router.get("/admin/overview", requirePollAdmin, async (_req, res) => {
   try {
     const db = await getPollDb();
     const users = await db
@@ -489,13 +558,13 @@ router.get("/admin/overview", requireGoogleUser, requirePollAdmin, async (_req, 
   }
 });
 
-router.post("/admin/coins", requireGoogleUser, requirePollAdmin, async (req, res) => {
+router.post("/admin/coins", requirePollAdmin, async (req, res) => {
   try {
     const email = String(req.body?.email || "").trim().toLowerCase();
     const amount = Number(req.body?.amount);
     const mode = req.body?.mode === "set" ? "set" : "add";
 
-    if (!email || !Number.isFinite(amount)) {
+    if (!email || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email) || !Number.isFinite(amount) || Math.abs(amount) > 1000000) {
       return res.status(400).json({ ok: false, error: "Valid email and coin amount required." });
     }
 
@@ -521,11 +590,11 @@ router.post("/admin/coins", requireGoogleUser, requirePollAdmin, async (req, res
   }
 });
 
-router.post("/admin/ban-user", requireGoogleUser, requirePollAdmin, async (req, res) => {
+router.post("/admin/ban-user", requirePollAdmin, async (req, res) => {
   try {
     const email = String(req.body?.email || "").trim().toLowerCase();
     const isBanned = Boolean(req.body?.isBanned);
-    if (!email) {
+    if (!email || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) {
       return res.status(400).json({ ok: false, error: "Valid email required." });
     }
 
@@ -538,10 +607,11 @@ router.post("/admin/ban-user", requireGoogleUser, requirePollAdmin, async (req, 
   }
 });
 
-router.post("/admin/add-partner", requireGoogleUser, requirePollAdmin, async (req, res) => {
+router.post("/admin/add-partner", requirePollAdmin, async (req, res) => {
+  const { pin: _ignoredPin, ...partnerBody } = req.body || {};
   const engineResult = await fetchBotEngine("/api/internal/partners/register", {
     method: "POST",
-    body: req.body || {},
+    body: partnerBody,
   });
   return res.status(engineResult.status).json(engineResult.data);
 });
