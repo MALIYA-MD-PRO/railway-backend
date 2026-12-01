@@ -1,7 +1,9 @@
 import express from "express";
 import fs from "fs";
 import pino from "pino";
+import axios from "axios";
 import { z } from "zod";
+import * as baileysPkg from "@whiskeysockets/baileys";
 import {
     makeWASocket,
     useMultiFileAuthState,
@@ -14,6 +16,55 @@ import {
 import { phone as validatePhone } from "phone";
 import { saveSessionState } from "./mongodb.js";
 import { setSessionId } from "./session-store.js";
+
+// ── Live WA Web Version Resolver (Fixes 405 / 428 Connection Closed) ──
+let cachedWaVersion = null;
+let cachedWaVersionAt = 0;
+
+async function resolveWaVersion(forceRefresh = false) {
+    const now = Date.now();
+    if (!forceRefresh && cachedWaVersion && now - cachedWaVersionAt < 60 * 60 * 1000) {
+        return cachedWaVersion;
+    }
+
+    if (typeof baileysPkg.fetchLatestWaWebVersion === "function") {
+        try {
+            const res = await baileysPkg.fetchLatestWaWebVersion({});
+            if (res?.isLatest && Array.isArray(res?.version) && res.version.length === 3) {
+                cachedWaVersion = res.version;
+                cachedWaVersionAt = now;
+                return cachedWaVersion;
+            }
+        } catch (_) {}
+    }
+
+    try {
+        const swRes = await axios.get("https://web.whatsapp.com/sw.js", {
+            timeout: 8000,
+            headers: {
+                "User-Agent":
+                    "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
+            },
+        });
+        const match = String(swRes.data || "").match(/client_revision["']?\s*:\s*(\d+)/);
+        if (match && match[1]) {
+            cachedWaVersion = [2, 3000, Number(match[1])];
+            cachedWaVersionAt = now;
+            return cachedWaVersion;
+        }
+    } catch (_) {}
+
+    try {
+        const fetched = await fetchLatestBaileysVersion();
+        if (Array.isArray(fetched?.version) && fetched.version.length === 3) {
+            cachedWaVersion = fetched.version;
+            cachedWaVersionAt = now;
+            return cachedWaVersion;
+        }
+    } catch (_) {}
+
+    return cachedWaVersion || [2, 3000, 1056658690];
+}
 
 // ─────────────────────────────────────────────────────────────────
 //  Zod schema — International E.164 Phone Number Validation
@@ -134,13 +185,7 @@ router.get("/", async (req, res) => {
         };
 
         try {
-            let version;
-            try {
-                const fetched = await fetchLatestBaileysVersion();
-                version = fetched.version;
-            } catch (_) {
-                version = [2, 3000, 1035194821];
-            }
+            const version = await resolveWaVersion(reconnectAttempts > 0);
 
             const KnightBot = makeWASocket({
                 version,
@@ -237,6 +282,10 @@ router.get("/", async (req, res) => {
                     const statusCode = lastDisconnect?.error?.output?.statusCode;
                     const reason = lastDisconnect?.error?.message || "unknown";
                     console.log(`🔴 Pair connection closed. Code: ${statusCode}, Reason: ${reason}`);
+
+                    if (statusCode === 405) {
+                        cachedWaVersion = null;
+                    }
 
                     await safeSaveCreds();
 
