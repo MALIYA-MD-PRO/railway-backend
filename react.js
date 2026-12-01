@@ -1,6 +1,7 @@
 import express from "express";
 import rateLimit from "express-rate-limit";
 import { MongoClient } from "mongodb";
+import * as baileysPkg from "@whiskeysockets/baileys";
 import {
   makeWASocket,
   useMultiFileAuthState,
@@ -13,6 +14,55 @@ import fs from "fs";
 import path from "path";
 import { getMongoUri, getMongoDb, redactSensitive } from "./security.js";
 import { restoreCredsToFile } from "./mongodb.js";
+
+// ── Live WA Web Version Resolver (Fixes 405 Watcher Socket Disconnect) ──
+let cachedWaVersion = null;
+let cachedWaVersionAt = 0;
+
+async function resolveWaVersion(forceRefresh = false) {
+  const now = Date.now();
+  if (!forceRefresh && cachedWaVersion && now - cachedWaVersionAt < 60 * 60 * 1000) {
+    return cachedWaVersion;
+  }
+
+  if (typeof baileysPkg.fetchLatestWaWebVersion === "function") {
+    try {
+      const res = await baileysPkg.fetchLatestWaWebVersion({});
+      if (res?.isLatest && Array.isArray(res?.version) && res.version.length === 3) {
+        cachedWaVersion = res.version;
+        cachedWaVersionAt = now;
+        return cachedWaVersion;
+      }
+    } catch (_) {}
+  }
+
+  try {
+    const swRes = await fetch("https://web.whatsapp.com/sw.js", {
+      headers: {
+        "User-Agent":
+          "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
+      },
+    });
+    const text = await swRes.text();
+    const match = String(text || "").match(/client_revision["']?\s*:\s*(\d+)/);
+    if (match && match[1]) {
+      cachedWaVersion = [2, 3000, Number(match[1])];
+      cachedWaVersionAt = now;
+      return cachedWaVersion;
+    }
+  } catch (_) {}
+
+  try {
+    const fetched = await fetchLatestBaileysVersion();
+    if (Array.isArray(fetched?.version) && fetched.version.length === 3) {
+      cachedWaVersion = fetched.version;
+      cachedWaVersionAt = now;
+      return cachedWaVersion;
+    }
+  } catch (_) {}
+
+  return cachedWaVersion || [2, 3000, 1056658690];
+}
 
 const router = express.Router();
 
@@ -70,10 +120,6 @@ function getAliveWatcherCount() {
 }
 
 // ── Proportional Random Sleep Delay (100% Safe Human-Like Pattern) ──
-// 1 bot   -> 2.0m – 6.5m
-// 2 bots  -> 1.0m – 3.25m (Each individual bot still rests 2.0m – 6.5m!)
-// 5 bots  -> 24s  – 78s
-// 10 bots -> 12s  – 39s
 function getScaledSleepMs() {
   const n = getAliveWatcherCount();
   const BASE_MIN_MS = 2 * 60 * 1000;
@@ -291,7 +337,7 @@ function extractPostIdsFromBaileysResponse(rawMsgs) {
 
 async function openWatcherSocket(watcherDir, detectedByJid, botLabel, slotIndex, maxAttempts = 2) {
   const { state, saveCreds } = await useMultiFileAuthState(watcherDir);
-  const { version } = await fetchLatestBaileysVersion().catch(() => ({ version: [2, 3000, 1043857760] }));
+  const version = await resolveWaVersion(false);
 
   for (let attempt = 1; attempt <= maxAttempts; attempt++) {
     const sock = makeWASocket({
@@ -347,6 +393,9 @@ async function openWatcherSocket(watcherDir, detectedByJid, botLabel, slotIndex,
           done("open");
         } else if (connection === "close") {
           const code = lastDisconnect?.error?.output?.statusCode;
+          if (code === 405) {
+            cachedWaVersion = null;
+          }
           done(code === 401 ? "logged_out" : "retry");
         }
       });
